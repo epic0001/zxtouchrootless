@@ -76,9 +76,13 @@ static BOOL zxKbdSendSingleCommandViaNotify(uint8_t taskId, const uint8_t *utf8B
         notify_set_state(gCmdToken, zxKbdPackCmd(seq, taskId, utf8Len, arg16));
         notify_post(ZX_KBD_NOTIFY_CMD);
 
+        // A second, not 200 ms: the receiver ACKs only after inserting on its
+        // main thread, and a busy app can take longer than that. Timing out
+        // early reports a failure for text that then arrives anyway, so a
+        // script that retries would type it twice.
         long waitResult = dispatch_semaphore_wait(
             gKbdAckSem,
-            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC))
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1000 * NSEC_PER_MSEC))
         );
 
         if (waitResult == 0) {
@@ -91,6 +95,16 @@ static BOOL zxKbdSendSingleCommandViaNotify(uint8_t taskId, const uint8_t *utf8B
                 dispatch_semaphore_wait(gKbdAckSem, DISPATCH_TIME_NOW);
                 acked = YES;
             }
+        }
+
+        // notifyd state is global and has no notion of who may read it, so
+        // anything left in these slots stays readable by every process on the
+        // device. Zero them once the exchange is over rather than leaving the
+        // tail of whatever was typed, a password say, sitting there. Receivers
+        // reject payloads containing NUL, so a late reader drops this instead
+        // of typing it.
+        for (int i = 0; i < slotCount && i < ZX_KBD_DATA_SLOTS; i++) {
+            notify_set_state(gDataTokens[i], 0);
         }
     });
     return acked;

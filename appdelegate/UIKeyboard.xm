@@ -52,6 +52,9 @@ static uint32_t gLastSeq = 0;
                     size_t copyLen = (payloadLen - offset < 8) ? (payloadLen - offset) : 8;
                     memcpy(buf + offset, &word, copyLen);
                 }
+                // The sender zeroes the slots when an exchange ends. Reading them
+                // after that yields NULs, which are never real typed text.
+                if (memchr(buf, 0, payloadLen)) return;
                 content = [[NSString alloc] initWithBytes:buf length:payloadLen encoding:NSUTF8StringEncoding];
                 if (!content) return;
             }

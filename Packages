@@ -1,14 +1,14 @@
 Package: com.zjx.ioscontrol
-Version: 1.0.1
+Version: 1.1.0
 Architecture: iphoneos-arm64e
 Maintainer: Epic0001
 Installed-Size: 4996
 Depends: mobilesubstrate | ellekit, firmware (>= 15.0)
-Filename: debs/com.zjx.ioscontrol_1.0.1_roothide.deb
-Size: 1031086
-MD5sum: f0904dd66fed5b4dbe2d353ad0fad6e6
-SHA1: c07c5d5ec7b614b7cf3b0154f3e77f5fade12ea6
-SHA256: 13ab6ef0fb07b81ffa540792e6b58f6700198228874e586bed76064515e0b2a3
+Filename: debs/com.zjx.ioscontrol_1.1.0_roothide.deb
+Size: 1044090
+MD5sum: 0c182b07e5b74b49be7c7707decc8332
+SHA1: f500103c8e1b94b847f5550a40433643c93a09d7
+SHA256: c1027d1c776b2fcb044150cd08f4bf1da48489505e75f2a08171e87e373a4ebe
 Section: Utilities
 Description: iOS 15-16 roothide touch simulation (Serotonin)
 Tag: role::developer
@@ -19,16 +19,16 @@ Depiction: https://epic0001.github.io/zxtouchrootless
 SileoDepiction: https://epic0001.github.io/zxtouchrootless/depiction.json
 
 Package: com.zjx.ioscontrol
-Version: 1.0.1
+Version: 1.1.0
 Architecture: iphoneos-arm64
 Maintainer: Epic0001
 Installed-Size: 4996
 Depends: mobilesubstrate | ellekit, firmware (>= 15.0)
-Filename: debs/com.zjx.ioscontrol_1.0.1_rootless.deb
-Size: 1033660
-MD5sum: 552617cf3b4b3cb159da9dbb139fae2e
-SHA1: 529806fcbe101184ed2318cc7bc2922a73947c87
-SHA256: 6c4b53b035b3ed0a4c5c808e02d18ca12f1610241323c74c5f9365ad306095ec
+Filename: debs/com.zjx.ioscontrol_1.1.0_rootless.deb
+Size: 1048328
+MD5sum: 1d372eb4c07843f8d3197304513269c5
+SHA1: c7b99679ae35b9ef75c876f5cf0526ffd0cf806b
+SHA256: c057094681d6a740750195ac9aa3e4f51a9e245a03d2b2842d1703d4a74ea20b
 Section: Utilities
 Description: iOS 15-18 rootless touch simulation (Dopamine, Dopamine 3, NathanLR)
 Tag: role::developer

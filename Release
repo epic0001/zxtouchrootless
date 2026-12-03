@@ -6,13 +6,13 @@ Codename: ios
 Architectures: iphoneos-arm64 iphoneos-arm64e
 Components: main
 Description: ZXTouch Rootless - iOS 15-18 touch simulation
-Date: Thu, 15 Oct 2026 22:35:27 GMT
+Date: Thu, 03 Dec 2026 07:18:55 GMT
 MD5Sum:
- 7669fd23afb036b5ce8fb8c3ed600652 1454 Packages
- 4944685f74c7665a016e80ccbe024aa5 616 Packages.gz
+ b7dd3dd74d9331d71540159f78b4cd4f 1454 Packages
+ b4867311a1b43e462f925bf8df4194f3 618 Packages.gz
 SHA1:
- 0cd39ba4847e7449d51f882d666c5529ac9fcc36 1454 Packages
- 40ab4e8370e26ee45a64f8a9120b18b15114cc9c 616 Packages.gz
+ 9757d635797e79eaaa3c221a57c9398250f5b5c1 1454 Packages
+ d975d5a873fc70051d5e1088c7130bb3c4f5a8fd 618 Packages.gz
 SHA256:
- 175a2e7a59db72c3e1b0123a2bafd19776205df75518a118fa6929d87cda396c 1454 Packages
- 10c4b75dedd8ffb054cab4001763e87f52bbe8040da6ac5f10460227985a1fd9 616 Packages.gz
+ 3130c522be07c9b318bcf3a01ad6c5ae472842f470c7a537e86f3654c8ff3ad7 1454 Packages
+ 8c1cb98b5d23b3fdd7d1b20f88526dfd625cd45b6f42e566c113a810f3bb809a 618 Packages.gz

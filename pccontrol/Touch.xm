@@ -4,6 +4,7 @@
 #include "AlertBox.h"
 #include <os/lock.h>
 #include <string.h>
+#include <sys/sysctl.h>
 
 #define TOUCH_SENDER_ID_PLIST_FILE_NAME @"senderid.plist"
 
@@ -132,19 +133,35 @@ static void postIOHIDEvent(IOHIDEventRef event)
 }
 
 /*
+When the device last booted, from the kernel.
+
+This used to be now - NSProcessInfo.systemUptime, but systemUptime stops while
+the device sleeps, so that value drifts later every time it does. After any
+sleep it stopped matching the saved one, the cached sender id was thrown away,
+and injected touches were silently ignored until someone touched the screen.
+*/
+static NSInteger zxBootTime(void)
+{
+    struct timeval boottime;
+    size_t size = sizeof(boottime);
+    int mib[2] = { CTL_KERN, KERN_BOOTTIME };
+    if (sysctl(mib, 2, &boottime, &size, NULL, 0) != 0 || boottime.tv_sec == 0) {
+        return 0;
+    }
+    return (NSInteger)boottime.tv_sec;
+}
+
+/*
 Get sender id. If the device has not been rebooted, read senderid from file. Otherwise start set sender id callback
 */
 void initSenderId()
 {
     NSString *plistPath = [NSString stringWithFormat:@"%@/coreutils/touching/%@", getDocumentRoot(), TOUCH_SENDER_ID_PLIST_FILE_NAME];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:plistPath])
+    NSInteger thisRebootTime = zxBootTime();
+    if (thisRebootTime != 0 && [[NSFileManager defaultManager] fileExistsAtPath:plistPath])
     {
-        // check start time
-        NSInteger currentTime = [[NSDate date] timeIntervalSince1970];
-        NSInteger timeSinceReboot = [NSProcessInfo processInfo].systemUptime;
-        NSInteger thisRebootTime = currentTime - timeSinceReboot;
-        NSLog(@"com.zjx.springboard: currentTime: %ld, time since reboot: %ld, last reboot time: %ld", currentTime, timeSinceReboot, thisRebootTime);
-        
+        NSLog(@"com.zjx.springboard: boot time: %ld", (long)thisRebootTime);
+
         NSDictionary *data = [NSDictionary dictionaryWithContentsOfFile:plistPath];
         NSInteger lastRebootTime = [data[@"lastReboot"] longValue];
         
@@ -195,9 +212,7 @@ static void setSenderIdCallback(void* target, void* refcon, IOHIDServiceRef serv
 
 			senderID = IOHIDEventGetSenderID(event);
 
-            NSInteger currentTime = [[NSDate date] timeIntervalSince1970];
-            NSInteger timeSinceReboot = [NSProcessInfo processInfo].systemUptime;
-            NSInteger rebootTime = currentTime - timeSinceReboot;
+            NSInteger rebootTime = zxBootTime();
 
             NSDictionary *dict = @{@"lastReboot":@(rebootTime), @"senderID": @(senderID)};
 

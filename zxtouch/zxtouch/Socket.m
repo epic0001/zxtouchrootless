@@ -96,6 +96,32 @@
     return [NSString stringWithUTF8String:buffer] ?: @"";
 }
 
+-(NSString*) recvLine
+{
+    const NSUInteger maxLineBytes = 1024 * 1024;
+    NSMutableData *data = [NSMutableData data];
+    NSData *crlf = [NSData dataWithBytes:"\r\n" length:2];
+    char chunk[4096];
+
+    while (data.length < maxLineBytes) {
+        ssize_t received = recv(socketHandle, chunk, sizeof(chunk), 0);
+        if (received < 0 && errno == EINTR) {
+            continue;
+        }
+        if (received <= 0) {
+            NSLog(@"### com.zjx.zxtouchb: recvLine returned %zd (%s)", received, strerror(errno));
+            break;
+        }
+        [data appendBytes:chunk length:(NSUInteger)received];
+        NSRange endRange = [data rangeOfData:crlf options:0 range:NSMakeRange(0, data.length)];
+        if (endRange.location != NSNotFound) {
+            NSData *lineData = [data subdataWithRange:NSMakeRange(0, endRange.location + 2)];
+            return [[NSString alloc] initWithData:lineData encoding:NSUTF8StringEncoding] ?: @"";
+        }
+    }
+    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 -(void)close {
     if (!socketHandle)
         return;

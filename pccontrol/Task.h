@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <signal.h>
 
 
 #define TASK_PERFORM_TOUCH 10
@@ -36,7 +37,7 @@
 
 #define TASK_TEST 99
 
-void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef = NULL);
+void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef = NULL, volatile sig_atomic_t *cancelRequested = NULL);
 static int getTaskType(UInt8* dataArray);
 
 #endif

@@ -6,12 +6,22 @@
 #include "Runner.h"
 
 
+@interface ZXSocketClientCancelToken : NSObject {
+@public
+    volatile sig_atomic_t cancelled;
+}
+@end
+
+@implementation ZXSocketClientCancelToken
+@end
+
 CFSocketRef socketRef;
 CFWriteStreamRef writeStreamRef = NULL;
 CFReadStreamRef readStreamRef = NULL;
 static NSMutableDictionary *socketClients = NULL;
 static NSMutableDictionary *socketClientBuffers = NULL;
 static NSMutableDictionary *socketClientQueues = NULL;
+static NSMutableDictionary *socketClientCancelTokens = NULL;
 // Write streams of clients connected from this device. Read from task queues
 // and written from the run loop thread, so access goes through @synchronized.
 static NSMutableSet *socketLoopbackClients = NULL;
@@ -55,6 +65,7 @@ void socketServer()
         socketClients = [[NSMutableDictionary alloc] init];
         socketClientBuffers = [[NSMutableDictionary alloc] init];
         socketClientQueues = [[NSMutableDictionary alloc] init];
+        socketClientCancelTokens = [[NSMutableDictionary alloc] init];
         socketLoopbackClients = [[NSMutableSet alloc] init];
 
         NSLog(@"### com.zjx.springboard: connection waiting");
@@ -88,9 +99,15 @@ static void readStream(CFReadStreamRef readStream, CFStreamEventType eventype, v
             }
         }
 
+        ZXSocketClientCancelToken *cancelToken = [socketClientCancelTokens objectForKey:clientKey];
+        if (cancelToken != nil) {
+            cancelToken->cancelled = 1;
+        }
+
         [socketClients removeObjectForKey:clientKey];
         [socketClientBuffers removeObjectForKey:clientKey];
         [socketClientQueues removeObjectForKey:clientKey];
+        [socketClientCancelTokens removeObjectForKey:clientKey];
 
         CFReadStreamSetClient(readStream, kCFStreamEventNone, NULL, NULL);
         CFReadStreamUnscheduleFromRunLoop(readStream, CFRunLoopGetCurrent(), kCFRunLoopCommonModes);
@@ -116,6 +133,7 @@ static void readStream(CFReadStreamRef readStream, CFStreamEventType eventype, v
     // longer blocks every other connection the way a single shared serial queue
     // would.
     dispatch_queue_t clientQueue = [socketClientQueues objectForKey:clientKey];
+    ZXSocketClientCancelToken *cancelToken = [socketClientCancelTokens objectForKey:clientKey];
     id writeStreamValue = [socketClients objectForKey:clientKey];
     CFWriteStreamRef clientWriteStream =
         (writeStreamValue != nil) ? (CFWriteStreamRef)[writeStreamValue longValue] : NULL;
@@ -149,10 +167,14 @@ static void readStream(CFReadStreamRef readStream, CFStreamEventType eventype, v
 
         void (^runTask)(void) = ^{
             @autoreleasepool {
+                if (cancelToken && cancelToken->cancelled) {
+                    return;
+                }
+                volatile sig_atomic_t *cancelFlag = cancelToken ? &cancelToken->cancelled : NULL;
                 if (clientWriteStream != NULL) {
-                    processTask((UInt8 *)[nullTerminatedCommand mutableBytes], clientWriteStream);
+                    processTask((UInt8 *)[nullTerminatedCommand mutableBytes], clientWriteStream, cancelFlag);
                 } else {
-                    processTask((UInt8 *)[nullTerminatedCommand mutableBytes]);
+                    processTask((UInt8 *)[nullTerminatedCommand mutableBytes], NULL, cancelFlag);
                 }
             }
         };
@@ -276,6 +298,7 @@ static void TCPServerAcceptCallBack(CFSocketRef socket, CFSocketCallBackType typ
             if (clientQueue) {
                 [socketClientQueues setObject:clientQueue forKey:@((long)readStreamRef)];
             }
+            [socketClientCancelTokens setObject:[ZXSocketClientCancelToken new] forKey:@((long)readStreamRef)];
             //const char *str = "+++welcome++++\n";
             
             //CFWriteStreamWrite(writeStreamRef, (UInt8 *)str, strlen(str) + 1);	

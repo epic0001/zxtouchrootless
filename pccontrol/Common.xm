@@ -1,3 +1,4 @@
+#define ZX_SHELL_CAPTURE_IMPLEMENTATION
 #include "Common.h"
 #include "Config.h"
 #include "Runner.h"
@@ -310,7 +311,51 @@ pid_t system2(const char *command, int *infp, int *outfp)
 // Set once SpringBoard has been refused a spawn even after re-acquiring the
 // Dopamine exec grant. That does not change for the life of the process, so
 // later calls go straight to zxtouch-runner instead of failing again first.
-static volatile BOOL gInProcessSpawnBlocked = NO;
+static volatile int gInProcessSpawnBlocked = 0;
+
+static BOOL zxResolveShellPath(char *outBuf, size_t outSize)
+{
+    if (!outBuf || outSize == 0) return NO;
+
+    const char *shellPath = jbroot("/bin/sh");
+    if (!shellPath || !zxPathLooksExecutable(shellPath)) {
+        // jbroot() returned something unusable; try known rootless fallbacks.
+        static const char *candidates[] = {
+            "/var/jb/bin/sh",
+            "/var/jb/usr/bin/sh",
+            "/bin/sh",
+            "/usr/bin/sh",
+            NULL
+        };
+        shellPath = NULL;
+        for (int i = 0; candidates[i]; ++i) {
+            if (zxPathLooksExecutable(candidates[i])) {
+                shellPath = candidates[i];
+                break;
+            }
+        }
+        if (!shellPath) {
+            NSString *report = [NSString stringWithFormat:
+                @"ZXTouch: no usable shell found. jbroot(\"/bin/sh\") = %@", jbroot(@"/bin/sh")];
+            NSLog(@"com.zjx.springboard: %@", report);
+            zxAppendRuntimeLog(report);
+            return NO;
+        }
+    }
+
+    // jbroot() returns a pointer into a single static buffer shared by every
+    // caller in the process. Copy it now: any later jbroot() call, here or on
+    // another thread running a different script, would otherwise rewrite the
+    // path out from under us mid-spawn.
+    strlcpy(outBuf, shellPath, outSize);
+    return YES;
+}
+
+static bool zxReacquireExecGrantThunk(const char *shellPath, void *ctx)
+{
+    (void)ctx;
+    return zxReacquireJailbreakExecGrant(shellPath) ? true : false;
+}
 
 // Returns YES if the runner took the job, with its result in *result.
 static BOOL zxRunThroughRunner(const char *command, pid_t *processGroup,
@@ -331,12 +376,100 @@ static BOOL zxRunThroughRunner(const char *command, pid_t *processGroup,
     return YES;
 }
 
+static BOOL zxRunCaptureThroughRunner(const char *command, int timeoutMs,
+                                      size_t maxOutputBytes,
+                                      volatile sig_atomic_t *cancelRequested,
+                                      ZXShellCaptureResult *result)
+{
+    if (!zxRunnerWaitAvailable(5.0)) {
+        zxAppendRuntimeLog(@"ZXTouch: SpringBoard cannot start processes on this system and zxtouch-runner is not connected. Reinstall ZXTouch, or reboot and re-jailbreak, so the runner daemon is loaded.");
+        return NO;
+    }
+
+    static dispatch_once_t announced;
+    dispatch_once(&announced, ^{
+        zxAppendRuntimeLog(@"ZXTouch: SpringBoard is not allowed to start processes on this system, so shell commands run through zxtouch-runner.");
+    });
+
+    return zxRunnerRunCommandWithOutput(command, timeoutMs, maxOutputBytes, cancelRequested, result);
+}
+
+void zxRunShellCommandWithOutput(const char *command,
+                                 int timeoutMs,
+                                 size_t maxOutputBytes,
+                                 volatile sig_atomic_t *cancelRequested,
+                                 ZXShellCaptureResult *result)
+{
+    if (!result) return;
+    zxShellCaptureResultInit(result);
+
+    if (!command) {
+        result->status = ZX_SHELL_STATUS_SPAWN_ERROR;
+        result->errorNumber = EINVAL;
+        snprintf(result->errorMessage, sizeof(result->errorMessage), "Missing shell command");
+        return;
+    }
+
+    int effectiveTimeout = (timeoutMs != 0) ? timeoutMs : ZX_SHELL_CAPTURE_DEFAULT_TIMEOUT_MS;
+    size_t effectiveMaxOutput = (maxOutputBytes > 0) ? maxOutputBytes : (size_t)ZX_SHELL_CAPTURE_DEFAULT_MAX_OUTPUT;
+
+    if (__atomic_load_n(&gInProcessSpawnBlocked, __ATOMIC_ACQUIRE) != 0) {
+        if (!zxRunCaptureThroughRunner(command, effectiveTimeout, effectiveMaxOutput, cancelRequested, result)) {
+            result->status = ZX_SHELL_STATUS_RUNNER_ERROR;
+            result->exitCode = -1;
+            snprintf(result->errorMessage, sizeof(result->errorMessage),
+                     "SpringBoard cannot start processes and zxtouch-runner is not connected");
+        }
+        return;
+    }
+
+    char shellPathBuf[PATH_MAX];
+    if (!zxResolveShellPath(shellPathBuf, sizeof(shellPathBuf))) {
+        result->status = ZX_SHELL_STATUS_SPAWN_ERROR;
+        result->errorNumber = ENOENT;
+        snprintf(result->errorMessage, sizeof(result->errorMessage), "No usable shell found");
+        return;
+    }
+
+    ZXShellCaptureOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.maxOutputBytes = effectiveMaxOutput;
+    opts.timeoutMs = effectiveTimeout;
+    opts.postExitDrainGraceMs = ZX_SHELL_CAPTURE_DEFAULT_DRAIN_GRACE_MS;
+    opts.allowForkFallback = false;
+    opts.reacquireExecGrant = zxReacquireExecGrantThunk;
+    opts.cancelRequested = cancelRequested;
+
+    zxShellRunCapture(shellPathBuf, command, &opts, result);
+
+    if (result->status == ZX_SHELL_STATUS_SPAWN_ERROR && result->errorNumber == EPERM) {
+        __atomic_store_n(&gInProcessSpawnBlocked, 1, __ATOMIC_RELEASE);
+
+        NSString *report = [NSString stringWithFormat:
+            @"ZXTouch: posix_spawn(%s) failed for TASK_RUN_SHELL: %s (errno %d)",
+            shellPathBuf, strerror(result->errorNumber), result->errorNumber];
+        NSLog(@"com.zjx.springboard: %@", report);
+        zxAppendRuntimeLog(report);
+
+        zxShellCaptureResultFree(result);
+        if (zxRunCaptureThroughRunner(command, effectiveTimeout, effectiveMaxOutput, cancelRequested, result)) {
+            return;
+        }
+
+        // Runner is unavailable; try fork + execve fallback as a last resort.
+        zxAppendRuntimeLog(@"ZXTouch: retrying TASK_RUN_SHELL with fork + execve.");
+        opts.allowForkFallback = true;
+        opts.reacquireExecGrant = NULL;
+        zxShellRunCapture(shellPathBuf, command, &opts, result);
+    }
+}
+
 pid_t system2Cancelable(const char *command, int *infp, int *outfp,
                         pid_t *processGroup, volatile sig_atomic_t *cancelRequested)
 {
     // The runner hands back an exit status, not pipes, so it can only serve
     // callers that do not want any. Every current caller passes NULL for both.
-    if (gInProcessSpawnBlocked && infp == NULL && outfp == NULL) {
+    if (__atomic_load_n(&gInProcessSpawnBlocked, __ATOMIC_ACQUIRE) != 0 && infp == NULL && outfp == NULL) {
         int result = -1;
         zxRunThroughRunner(command, processGroup, cancelRequested, &result);
         return result;
@@ -358,38 +491,13 @@ pid_t system2Cancelable(const char *command, int *infp, int *outfp,
         return -1;
     }
 
-    const char *shellPath = jbroot("/bin/sh");
-    if (!shellPath || !zxPathLooksExecutable(shellPath)) {
-        // jbroot() returned something unusable; try known rootless fallbacks.
-        static const char *candidates[] = {
-            "/var/jb/bin/sh",
-            "/var/jb/usr/bin/sh",
-            "/bin/sh",
-            "/usr/bin/sh",
-            NULL
-        };
-        shellPath = NULL;
-        for (int i = 0; candidates[i]; ++i) {
-            if (zxPathLooksExecutable(candidates[i])) { shellPath = candidates[i]; break; }
-        }
-        if (!shellPath) {
-            NSString *report = [NSString stringWithFormat:
-                @"ZXTouch: no usable shell found. jbroot(\"/bin/sh\") = %@", jbroot(@"/bin/sh")];
-            NSLog(@"com.zjx.springboard: %@", report);
-            zxAppendRuntimeLog(report);
-            close(p_stdin[0]); close(p_stdin[1]);
-            close(p_stdout[0]); close(p_stdout[1]);
-            return -1;
-        }
-    }
-
-    // jbroot() returns a pointer into a single static buffer shared by every
-    // caller in the process. Copy it now: any later jbroot() call, here or on
-    // another thread running a different script, would otherwise rewrite the
-    // path out from under us mid-spawn.
     char shellPathBuf[PATH_MAX];
-    strlcpy(shellPathBuf, shellPath, sizeof(shellPathBuf));
-    shellPath = shellPathBuf;
+    if (!zxResolveShellPath(shellPathBuf, sizeof(shellPathBuf))) {
+        close(p_stdin[0]); close(p_stdin[1]);
+        close(p_stdout[0]); close(p_stdout[1]);
+        return -1;
+    }
+    const char *shellPath = shellPathBuf;
 
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -484,7 +592,7 @@ pid_t system2Cancelable(const char *command, int *infp, int *outfp,
         // function stopped using fork in the first place), so neither call
         // works everywhere and each covers the other's gap.
         if (spawnErr == EPERM) {
-            gInProcessSpawnBlocked = YES;
+            __atomic_store_n(&gInProcessSpawnBlocked, 1, __ATOMIC_RELEASE);
 
             if (infp == NULL && outfp == NULL) {
                 int result = -1;

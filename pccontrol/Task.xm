@@ -38,7 +38,7 @@ static int getTaskType(UInt8* dataArray)
 /**
 Process Task
 */
-void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef)
+void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef, volatile sig_atomic_t *cancelRequested)
 {
     //NSLog(@"### com.zjx.springboard: task type: %d. Data: %s", getTaskType(buff), buff);
     UInt8 *eventData = buff + 0x2;
@@ -108,8 +108,55 @@ void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef)
     else if (taskType == TASK_RUN_SHELL)
     {
         @autoreleasepool{
-            system2([[NSString stringWithFormat:@"%@ -c \"%s\"", jbroot(@"/bin/sh"), eventData] UTF8String], NULL, NULL);
-            notifyClient((UInt8*)"0\r\n", writeStreamRef);
+            ZXShellCaptureResult result;
+            zxRunShellCommandWithOutput((const char *)eventData,
+                                        ZX_SHELL_CAPTURE_DEFAULT_TIMEOUT_MS,
+                                        ZX_SHELL_CAPTURE_DEFAULT_MAX_OUTPUT,
+                                        cancelRequested,
+                                        &result);
+
+            if (writeStreamRef != NULL) {
+                if (result.status == ZX_SHELL_STATUS_OK) {
+                    NSString *stdoutB64 = @"";
+                    if (result.stdoutBytes && result.stdoutLength > 0) {
+                        NSData *outData = [NSData dataWithBytesNoCopy:result.stdoutBytes
+                                                               length:result.stdoutLength
+                                                         freeWhenDone:NO];
+                        stdoutB64 = [outData base64EncodedStringWithOptions:0] ?: @"";
+                    }
+                    NSString *stderrB64 = @"";
+                    if (result.stderrBytes && result.stderrLength > 0) {
+                        NSData *errData = [NSData dataWithBytesNoCopy:result.stderrBytes
+                                                               length:result.stderrLength
+                                                         freeWhenDone:NO];
+                        stderrB64 = [errData base64EncodedStringWithOptions:0] ?: @"";
+                    }
+                    NSString *response = [NSString stringWithFormat:@"0;;%d;;%@;;%@\r\n",
+                                          result.exitCode, stdoutB64, stderrB64];
+                    NSData *responseData = [response dataUsingEncoding:NSUTF8StringEncoding];
+                    if (responseData) {
+                        notifyClientData((const UInt8 *)responseData.bytes,
+                                         (CFIndex)responseData.length,
+                                         writeStreamRef);
+                    }
+                } else if (result.status != ZX_SHELL_STATUS_CANCELLED) {
+                    NSString *errMsg = (result.errorMessage[0] != '\0')
+                        ? [NSString stringWithUTF8String:result.errorMessage]
+                        : @"Shell command failed";
+                    errMsg = [[errMsg stringByReplacingOccurrencesOfString:@"\r" withString:@" "]
+                              stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+                    errMsg = [errMsg stringByReplacingOccurrencesOfString:@";;" withString:@";"];
+                    NSString *response = [NSString stringWithFormat:@"-1;;%@\r\n", errMsg];
+                    NSData *responseData = [response dataUsingEncoding:NSUTF8StringEncoding];
+                    if (responseData) {
+                        notifyClientData((const UInt8 *)responseData.bytes,
+                                         (CFIndex)responseData.length,
+                                         writeStreamRef);
+                    }
+                }
+            }
+
+            zxShellCaptureResultFree(&result);
         }
     }
     else if (taskType == TASK_TOUCH_RECORDING_START)

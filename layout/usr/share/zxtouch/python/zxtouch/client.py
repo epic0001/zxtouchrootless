@@ -1,3 +1,5 @@
+import base64
+import binascii
 import time
 import socket
 from operator import index
@@ -139,14 +141,53 @@ class zxtouch:
         self.s.send(datahandler.format_socket_data(tasktypes.TASK_SHOW_ALERT_BOX, title, content, duration))
         return self._recv_response()
 
-    def run_shell_command(self, command):
-        """Run shell command on device as root
+    def run_shell_command(self, command, decode=True):
+        """Run a shell command on the device and capture its exit code and output.
 
-        :param command: command to run
-        :return: Result tuple: (success?, error_message/return value)
+        :param command: command to pass to `sh -c`
+        :param decode: if True (default), decode stdout/stderr as UTF-8 strings;
+                       if False, return raw bytes
+        :return: Result tuple:
+                 (True, {"exit_code": int | None, "stdout": str | bytes, "stderr": str | bytes})
+                 or (False, error_message) on spawn/timeout/protocol failure.
         """
-        self.s.send(datahandler.format_socket_data(tasktypes.TASK_RUN_SHELL, command))
-        return self._recv_response()
+        if not isinstance(command, str):
+            command = str(command)
+        if "\r\n" in command or "\x00" in command:
+            raise ValueError("Shell command must not contain CRLF or NUL bytes")
+
+        self.s.sendall(datahandler.format_socket_data(tasktypes.TASK_RUN_SHELL, command))
+        result = self._recv_response()
+        if not result[0]:
+            return False, result[1]
+
+        fields = result[1]
+        empty = "" if decode else b""
+        if not fields:
+            return True, {"exit_code": None, "stdout": empty, "stderr": empty}
+
+        if len(fields) < 3:
+            raise RuntimeError("Malformed ZXTouch shell response header")
+
+        try:
+            exit_code = int(fields[0])
+            stdout_bytes = base64.b64decode(fields[1].encode("ascii"), validate=True)
+            stderr_bytes = base64.b64decode(fields[2].encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError, binascii.Error) as error:
+            raise RuntimeError("Malformed ZXTouch shell response payload") from error
+
+        if decode:
+            stdout_value = stdout_bytes.decode("utf-8", errors="replace")
+            stderr_value = stderr_bytes.decode("utf-8", errors="replace")
+        else:
+            stdout_value = stdout_bytes
+            stderr_value = stderr_bytes
+
+        return True, {
+            "exit_code": exit_code,
+            "stdout": stdout_value,
+            "stderr": stderr_value,
+        }
 
     def prompt_input(self, title="ZXTouch", message="", placeholder="", default_value=""):
         """Ask the user for text using a native alert.

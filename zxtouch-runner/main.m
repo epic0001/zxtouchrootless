@@ -10,15 +10,21 @@
 // the real runner with a shared secret, and runs whatever the tweak sends it.
 //
 // One message per line, CRLF terminated:
-//   runner -> tweak   40<secret>                 register
-//                     41STARTED;;<job>;;<pid>     running; pid is also its process group
-//                     41DONE;;<job>;;<status>     exit code, or 128 + signal number
-//                     41FAILED;;<job>;;<errno>    the shell could not be started
+//   runner -> tweak   40<secret>                               register
+//                     41CAPS;;capture_v1                       advertise output capture support
+//                     41STARTED;;<job>;;<pid>                  running; pid is also its process group
+//                     41DONE;;<job>;;<status>                  exit code, or 128 + signal number
+//                     41FAILED;;<job>;;<errno>                 the shell could not be started
+//                     41CAPDONE;;<job>;;<code>;;<b64o>;;<b64e> captured command completed
+//                     41CAPFAIL;;<job>;;<kind>;;<b64msg>       captured command failed/timed out
 //   tweak -> runner   RUN;;<job>;;<base64 command>
+//                     RUNCAP;;<job>;;<timeoutMs>;;<maxBytes>;;<base64 command>
 //                     KILL;;<pgid>
 
 #import <Foundation/Foundation.h>
 #include <roothide.h>
+#define ZX_SHELL_CAPTURE_IMPLEMENTATION
+#include "../pccontrol/ShellCapture.h"
 #include <spawn.h>
 #include <signal.h>
 #include <errno.h>
@@ -29,6 +35,7 @@
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <netinet/in.h>
 
@@ -40,6 +47,8 @@ static NSString *const kSecretPath = @"/var/mobile/Library/ZXTouch/config/tweak/
 
 // Guards gSock, gGeneration and gGroups.
 static pthread_mutex_t gLock = PTHREAD_MUTEX_INITIALIZER;
+// Serializes socket writes so blocking send() never holds gLock.
+static pthread_mutex_t gSendLock = PTHREAD_MUTEX_INITIALIZER;
 static int gSock = -1;
 static unsigned long gGeneration = 0;
 static NSMutableSet<NSNumber *> *gGroups;
@@ -50,21 +59,25 @@ static void sendLine(unsigned long generation, NSString *line)
 {
     NSData *data = [[line stringByAppendingString:@"\r\n"] dataUsingEncoding:NSUTF8StringEncoding];
 
+    pthread_mutex_lock(&gSendLock);
     pthread_mutex_lock(&gLock);
+    int sock = (generation == gGeneration) ? gSock : -1;
+    pthread_mutex_unlock(&gLock);
+
     // A job can outlive the connection it arrived on. Its result must not be
     // written into a newer connection that reused the same descriptor number.
-    if (generation == gGeneration && gSock >= 0) {
+    if (sock >= 0) {
         const uint8_t *bytes = data.bytes;
         size_t left = data.length;
         while (left > 0) {
-            ssize_t n = send(gSock, bytes, left, 0);
+            ssize_t n = send(sock, bytes, left, 0);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             bytes += n;
             left -= (size_t)n;
         }
     }
-    pthread_mutex_unlock(&gLock);
+    pthread_mutex_unlock(&gSendLock);
 }
 
 static NSString *loadOrCreateSecret(void)
@@ -190,6 +203,89 @@ static void runJob(unsigned long generation, NSString *jobId, NSString *command)
     sendLine(generation, [NSString stringWithFormat:@"41DONE;;%@;;%d", jobId, code]);
 }
 
+typedef struct {
+    unsigned long generation;
+    const char *jobId;
+} ZXRunnerCaptureCtx;
+
+static void runnerCaptureOnStarted(pid_t pid, void *ctx)
+{
+    ZXRunnerCaptureCtx *c = (ZXRunnerCaptureCtx *)ctx;
+    BOOL alive = NO;
+    pthread_mutex_lock(&gLock);
+    if (c->generation == gGeneration && gSock >= 0) {
+        [gGroups addObject:@(pid)];
+        alive = YES;
+    }
+    pthread_mutex_unlock(&gLock);
+
+    if (!alive) {
+        // Connection dropped while spawning; kill immediately so the child doesn't linger.
+        kill(-pid, SIGKILL);
+        return;
+    }
+
+    sendLine(c->generation, [NSString stringWithFormat:@"41STARTED;;%s;;%d", c->jobId, pid]);
+}
+
+static void runnerCaptureOnExited(pid_t pid, void *ctx)
+{
+    (void)ctx;
+    pthread_mutex_lock(&gLock);
+    [gGroups removeObject:@(pid)];
+    pthread_mutex_unlock(&gLock);
+}
+
+static NSString *encodeBase64Bytes(const uint8_t *bytes, size_t length)
+{
+    if (!bytes || length == 0) return @"";
+    NSData *data = [NSData dataWithBytesNoCopy:(void *)bytes length:length freeWhenDone:NO];
+    return [data base64EncodedStringWithOptions:0] ?: @"";
+}
+
+static void runCaptureJob(unsigned long generation, NSString *jobId, NSString *command,
+                          int timeoutMs, size_t maxOutputBytes)
+{
+    if (timeoutMs <= 0 || timeoutMs > 300000) {
+        timeoutMs = ZX_SHELL_CAPTURE_DEFAULT_TIMEOUT_MS;
+    }
+    if (maxOutputBytes == 0 || maxOutputBytes > ZX_SHELL_CAPTURE_DEFAULT_MAX_OUTPUT) {
+        maxOutputBytes = ZX_SHELL_CAPTURE_DEFAULT_MAX_OUTPUT;
+    }
+
+    ZXRunnerCaptureCtx ctx = { generation, jobId.UTF8String };
+    ZXShellCaptureOptions opts;
+    memset(&opts, 0, sizeof(opts));
+    opts.maxOutputBytes = maxOutputBytes;
+    opts.timeoutMs = timeoutMs;
+    opts.postExitDrainGraceMs = ZX_SHELL_CAPTURE_DEFAULT_DRAIN_GRACE_MS;
+    opts.allowForkFallback = false;
+    opts.onStarted = runnerCaptureOnStarted;
+    opts.onExited = runnerCaptureOnExited;
+    opts.callbackCtx = &ctx;
+
+    ZXShellCaptureResult res;
+    zxShellRunCapture(gShellPath, command.UTF8String, &opts, &res);
+
+    if (res.status == ZX_SHELL_STATUS_OK) {
+        NSString *b64Out = encodeBase64Bytes(res.stdoutBytes, res.stdoutLength);
+        NSString *b64Err = encodeBase64Bytes(res.stderrBytes, res.stderrLength);
+        sendLine(generation, [NSString stringWithFormat:@"41CAPDONE;;%@;;%d;;%@;;%@",
+                              jobId, res.exitCode, b64Out, b64Err]);
+    } else {
+        NSString *kind = @"ERROR";
+        if (res.status == ZX_SHELL_STATUS_TIMEOUT) kind = @"TIMEOUT";
+        else if (res.status == ZX_SHELL_STATUS_CANCELLED) kind = @"CANCELLED";
+        else if (res.status == ZX_SHELL_STATUS_SPAWN_ERROR) kind = @"SPAWN";
+
+        NSString *b64Msg = encodeBase64Bytes((const uint8_t *)res.errorMessage, strlen(res.errorMessage));
+        sendLine(generation, [NSString stringWithFormat:@"41CAPFAIL;;%@;;%@;;%@",
+                              jobId, kind, b64Msg]);
+    }
+
+    zxShellCaptureResultFree(&res);
+}
+
 static void handleLine(unsigned long generation, NSString *line)
 {
     NSArray<NSString *> *parts = [line componentsSeparatedByString:@";;"];
@@ -205,6 +301,24 @@ static void handleLine(unsigned long generation, NSString *line)
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             @autoreleasepool {
                 runJob(generation, jobId, command);
+            }
+        });
+    }
+    else if (parts.count == 5 && [parts[0] isEqualToString:@"RUNCAP"]) {
+        NSString *jobId = parts[1];
+        int timeoutMs = [parts[2] intValue];
+        long long maxBytesRaw = [parts[3] longLongValue];
+        size_t maxBytes = (maxBytesRaw > 0) ? (size_t)maxBytesRaw : ZX_SHELL_CAPTURE_DEFAULT_MAX_OUTPUT;
+        NSData *decoded = [[NSData alloc] initWithBase64EncodedString:parts[4] options:0];
+        NSString *command = decoded ? [[NSString alloc] initWithData:decoded encoding:NSUTF8StringEncoding] : nil;
+        if (!command) {
+            NSString *b64Msg = encodeBase64Bytes((const uint8_t *)"Invalid shell command encoding", 30);
+            sendLine(generation, [NSString stringWithFormat:@"41CAPFAIL;;%@;;ERROR;;%@", jobId, b64Msg]);
+            return;
+        }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                runCaptureJob(generation, jobId, command, timeoutMs, maxBytes);
             }
         });
     }
@@ -232,6 +346,8 @@ static int connectToTweak(void)
 
     int one = 1;
     setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct timeval sendTimeout = { .tv_sec = 5, .tv_usec = 0 };
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, sizeof(sendTimeout));
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -271,6 +387,7 @@ int main(void)
             pthread_mutex_unlock(&gLock);
 
             sendLine(generation, [@"40" stringByAppendingString:secret]);
+            sendLine(generation, @"41CAPS;;capture_v1");
 
             NSData *crlf = [NSData dataWithBytes:"\r\n" length:2];
             NSMutableData *pending = [NSMutableData data];
@@ -279,24 +396,28 @@ int main(void)
                 ssize_t n = recv(s, buf, sizeof(buf), 0);
                 if (n < 0 && errno == EINTR) continue;
                 if (n <= 0) break;
-                [pending appendBytes:buf length:(NSUInteger)n];
+                @autoreleasepool {
+                    [pending appendBytes:buf length:(NSUInteger)n];
 
-                for (;;) {
-                    NSRange r = [pending rangeOfData:crlf options:0 range:NSMakeRange(0, pending.length)];
-                    if (r.location == NSNotFound) break;
-                    NSString *line = [[NSString alloc] initWithData:[pending subdataWithRange:NSMakeRange(0, r.location)]
-                                                           encoding:NSUTF8StringEncoding];
-                    [pending replaceBytesInRange:NSMakeRange(0, r.location + 2) withBytes:NULL length:0];
-                    if (line.length) handleLine(generation, line);
+                    for (;;) {
+                        NSRange r = [pending rangeOfData:crlf options:0 range:NSMakeRange(0, pending.length)];
+                        if (r.location == NSNotFound) break;
+                        NSString *line = [[NSString alloc] initWithData:[pending subdataWithRange:NSMakeRange(0, r.location)]
+                                                               encoding:NSUTF8StringEncoding];
+                        [pending replaceBytesInRange:NSMakeRange(0, r.location + 2) withBytes:NULL length:0];
+                        if (line.length) handleLine(generation, line);
+                    }
                 }
                 // A peer that never sends a line terminator is not the tweak.
                 if (pending.length > (1 << 20)) break;
             }
 
+            pthread_mutex_lock(&gSendLock);
             pthread_mutex_lock(&gLock);
             gSock = -1;
             pthread_mutex_unlock(&gLock);
             close(s);
+            pthread_mutex_unlock(&gSendLock);
 
             // SpringBoard is gone. Scripts talk to it constantly, so leaving
             // them running with nothing on the other end helps no one.

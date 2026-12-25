@@ -21,6 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
 -(void) sendChar: (char*)msg;
 -(BOOL) isConnected;
 -(NSString*) recv:(int)length;
+-(NSString*) recvLine;
 -(void)close;
 
 @end

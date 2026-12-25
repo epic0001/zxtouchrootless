@@ -313,19 +313,40 @@ if success:
 
 ---
 
-## Run shell command as root
+## Run shell command
 
 ```python
-def run_shell_command(command):
-    """Run a shell command as root
-	
+def run_shell_command(command, decode=True):
+    """Run a shell command on the device and capture its exit code and output
+
     Args:
-    	command: shell command string
-        
+        command: shell command string passed directly to `sh -c`
+        decode: if True (default), decode stdout/stderr as UTF-8 strings;
+                if False, return raw bytes
+
     Returns:
-        Result tuple (success, error_or_empty)
+        Result tuple. On execution, result is:
+        (True, {"exit_code": int, "stdout": str | bytes, "stderr": str | bytes})
+        On spawn failure or timeout, returns (False, error_message).
     """
 ```
+
+Code example:
+
+```python
+from zxtouch.client import zxtouch
+
+device = zxtouch("127.0.0.1")
+ok, result = device.run_shell_command("whoami && ls /tmp")
+if ok:
+    print("exit:", result["exit_code"])
+    print("stdout:", result["stdout"])
+    print("stderr:", result["stderr"])
+```
+
+The wire response for `TASK_RUN_SHELL` (`13<command>\r\n`) is a single CRLF-terminated line:
+`0;;<exit_code>;;<base64_stdout>;;<base64_stderr>\r\n` (up to 256 KiB captured per stream, 30 s default timeout),
+or `-1;;<error_message>\r\n` if the shell could not be started or timed out.
 
 ---
 

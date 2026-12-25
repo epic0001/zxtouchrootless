@@ -3,6 +3,7 @@
 
 #import <UIKit/UIKit.h>
 #include <signal.h>
+#include "ShellCapture.h"
 
 #define SYSTEM_VERSION_EQUAL_TO(v)                  ([[[UIDevice currentDevice] systemVersion] compare:v options:NSNumericSearch] == NSOrderedSame)
 #define SYSTEM_VERSION_GREATER_THAN(v)              ([[[UIDevice currentDevice] systemVersion] compare:v options:NSNumericSearch] == NSOrderedDescending)
@@ -35,6 +36,11 @@ NSString *getCommonConfigFilePath();
 pid_t system2(const char *command, int *infp, int *outfp);
 pid_t system2Cancelable(const char *command, int *infp, int *outfp,
                         pid_t *processGroup, volatile sig_atomic_t *cancelRequested);
+void zxRunShellCommandWithOutput(const char *command,
+                                 int timeoutMs,
+                                 size_t maxOutputBytes,
+                                 volatile sig_atomic_t *cancelRequested,
+                                 ZXShellCaptureResult *result);
 int call_system(const char *cmd);
 void zxAppendRuntimeLog(NSString *text);
 Boolean zxPathLooksExecutable(const char *path);

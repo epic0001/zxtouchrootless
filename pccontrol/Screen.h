@@ -15,6 +15,7 @@
 + (CGFloat)getScreenWidth;
 + (CGFloat)getScreenHeight;
 + (CGFloat)getScale;
++ (BOOL)isLandscapeRenderSurface;
 + (ZXScreenFrame)getScreenFrame;
 + (NSString*)screenShot;
 + (CGRect)getBounds;

@@ -136,6 +136,19 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     return _UICreateScreenUIImage();
 }
 
++ (BOOL)isLandscapeRenderSurface
+{
+    // The render surface is portrait on most devices and quarter-turned on
+    // newer iPads. Undo that hardware rotation before applying the app rotation.
+    static BOOL landscapeRenderSurface = NO;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        landscapeRenderSurface = [getDeviceName() rangeOfString:@"^iPad(?:[89]|[1-9][0-9]+),"
+                                                       options:NSRegularExpressionSearch].location != NSNotFound;
+    });
+    return landscapeRenderSurface;
+}
+
 + (CGImageRef)createScreenShotCGImageRef
 {
     ZXScreenFrame frame = [self getScreenFrame];
@@ -143,18 +156,13 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
         return NULL;
     }
 
-    // The render surface is portrait on most devices and quarter-turned on
-    // newer iPads. Undo that hardware rotation before applying the app rotation.
-    static BOOL landscapeRenderSurface;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        landscapeRenderSurface = [getDeviceName() rangeOfString:@"^iPad(?:[89]|[1-9][0-9]+),"
-                                                       options:NSRegularExpressionSearch].location != NSNotFound;
-    });
+    BOOL landscapeRenderSurface = [self isLandscapeRenderSurface];
     BOOL frameIsRotated = frame.rotation == ZXFrameRotatedLeft || frame.rotation == ZXFrameRotatedRight;
-    BOOL swapDimensions = landscapeRenderSurface != frameIsRotated;
-    int width = swapDimensions ? frame.height : frame.width;
-    int height = swapDimensions ? frame.width : frame.height;
+    int portraitWidth = frameIsRotated ? frame.height : frame.width;
+    int portraitHeight = frameIsRotated ? frame.width : frame.height;
+    int width = 0;
+    int height = 0;
+    ZXRawSurfaceSize(portraitWidth, portraitHeight, landscapeRenderSurface ? 1 : 0, &width, &height);
 
     int bytesPerElement = 4;
     int bytesPerRow = roundUp(bytesPerElement * width, 32);
@@ -193,14 +201,14 @@ OBJC_EXTERN UIImage *_UICreateScreenUIImage(void);
     IOSurfaceUnlock(screenSurface, 0, NULL);
     CFRelease(screenSurface);
 
-    // UIImage rotation is clockwise in screen coordinates. The render surface
-    // on newer iPads needs one additional clockwise quarter turn.
-    UIImageOrientation rotation;
-    switch (frame.rotation) {
-        case ZXFrameRotatedLeft: rotation = landscapeRenderSurface ? UIImageOrientationUp : UIImageOrientationLeft; break;
-        case ZXFrameRotatedRight: rotation = landscapeRenderSurface ? UIImageOrientationDown : UIImageOrientationRight; break;
-        case ZXFrameUpsideDown: rotation = landscapeRenderSurface ? UIImageOrientationLeft : UIImageOrientationDown; break;
-        default: rotation = landscapeRenderSurface ? UIImageOrientationRight : UIImageOrientationUp; break;
+    // UIImage rotation is clockwise in screen coordinates.
+    unsigned quarterTurns = ZXRenderQuarterTurns(frame.rotation, landscapeRenderSurface ? 1 : 0);
+    UIImageOrientation rotation = UIImageOrientationUp;
+    switch (quarterTurns) {
+        case 1: rotation = UIImageOrientationRight; break;
+        case 2: rotation = UIImageOrientationDown; break;
+        case 3: rotation = UIImageOrientationLeft; break;
+        default: rotation = UIImageOrientationUp; break;
     }
     if (!capture || rotation == UIImageOrientationUp) {
         return capture;

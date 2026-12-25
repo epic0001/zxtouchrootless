@@ -329,16 +329,17 @@ void processTask(UInt8 *buff, CFWriteStreamRef writeStreamRef)
                 NSString *header = [NSString stringWithFormat:@"0;;image/jpeg;;%lu\r\n",
                                                              (unsigned long)[jpegData length]];
                 NSData *headerData = [header dataUsingEncoding:NSUTF8StringEncoding];
-                if (!headerData || notifyClientData((const UInt8 *)[headerData bytes],
-                                                    (CFIndex)[headerData length],
-                                                    writeStreamRef) != 0) {
+                if (!headerData) {
+                    notifyClient((UInt8 *)"-1;;Unable to encode screenshot response header\r\n", writeStreamRef);
                     return;
                 }
                 responseHeaderSent = YES;
 
-                if (notifyClientData((const UInt8 *)[jpegData bytes],
-                                     (CFIndex)[jpegData length],
-                                     writeStreamRef) != 0) {
+                if (notifyClientDataParts((const UInt8 *)[headerData bytes],
+                                          (CFIndex)[headerData length],
+                                          (const UInt8 *)[jpegData bytes],
+                                          (CFIndex)[jpegData length],
+                                          writeStreamRef) != 0) {
                     NSLog(@"com.zjx.springboard: Failed to send screenshot JPEG payload.");
                 }
             }

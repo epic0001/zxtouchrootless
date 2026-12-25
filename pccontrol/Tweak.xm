@@ -10,7 +10,7 @@
 
 #include <mach/mach.h>
 #import <CoreGraphics/CoreGraphics.h>
-#import <IOKit/hid/IOHIDService.h>
+#include "headers/IOHIDService.h"
 
 #include<mach-o/dyld.h>
 

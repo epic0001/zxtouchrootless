@@ -7,15 +7,22 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
-#endif
 
 #define PORT 6000
 #define ADDR "0.0.0.0"
 
-void socketServer();
-static void readStream(CFReadStreamRef readStream, CFStreamEventType eventype, void * clientCallBackInfo);
-static void TCPServerAcceptCallBack(CFSocketRef socket, CFSocketCallBackType type, CFDataRef address, const void *data, void *info);
-int notifyClient(UInt8* msg, CFWriteStreamRef client);
+void socketServer(void);
+int notifyClient(UInt8 *msg, CFWriteStreamRef client);
 int notifyClientData(const UInt8 *data, CFIndex length, CFWriteStreamRef client);
+int notifyClientDataParts(const UInt8 *firstData, CFIndex firstLength,
+                          const UInt8 *secondData, CFIndex secondLength,
+                          CFWriteStreamRef client);
+typedef void (^ZXSocketAsyncWorkToken)(void);
+
 BOOL zxSocketClientIsLoopback(CFWriteStreamRef client);
+BOOL zxSocketClientIsOpen(CFWriteStreamRef client);
+void zxSocketCloseClient(CFWriteStreamRef client);
+ZXSocketAsyncWorkToken zxSocketBeginAsyncWork(CFWriteStreamRef client);
+
+#endif
 

@@ -51,7 +51,7 @@ void zxRunnerRegister(const char *secret, CFWriteStreamRef stream)
 
     // Port 6000 listens on every interface so ZXTouch can be driven over Wi-Fi.
     // The runner is always local, so a registration from anywhere else is not it.
-    if (!zxSocketClientIsLoopback(stream)) {
+    if (!stream || !zxSocketClientIsLoopback(stream)) {
         zxAppendRuntimeLog(@"ZXTouch: ignored a runner registration from a non-local connection.");
         return;
     }
@@ -64,10 +64,48 @@ void zxRunnerRegister(const char *secret, CFWriteStreamRef stream)
         return;
     }
 
+    CFWriteStreamRef previousStream = NULL;
+    NSArray<ZXRunnerJob *> *orphaned = nil;
+    BOOL registered = NO;
+
+    // Coordinate replacement with outgoing sends (lock order: gRunnerWriteLock
+    // -> gRunnerLock) so an in-flight RUN cannot be sent to a retired runner
+    // after its jobs are marked failed, and close the replaced runner so it
+    // terminates any abandoned child process groups.
+    [gRunnerWriteLock lock];
     [gRunnerLock lock];
-    gRunnerStream = stream;
+    if (zxSocketClientIsOpen(stream)) {
+        if (gRunnerStream != stream) {
+            previousStream = gRunnerStream;
+            gRunnerStream = (CFWriteStreamRef)CFRetain(stream);
+            if (previousStream) {
+                orphaned = gRunnerJobs.allValues;
+                for (ZXRunnerJob *job in orphaned) {
+                    if (!job.finished) {
+                        job.status = -1;
+                        job.finished = YES;
+                    }
+                }
+            }
+        }
+        registered = YES;
+    }
     [gRunnerLock unlock];
-    NSLog(@"com.zjx.springboard: zxtouch-runner connected.");
+
+    if (previousStream) {
+        zxSocketCloseClient(previousStream);
+    }
+    [gRunnerWriteLock unlock];
+
+    if (previousStream) {
+        CFRelease(previousStream);
+    }
+    for (ZXRunnerJob *job in orphaned) {
+        dispatch_semaphore_signal(job.signal);
+    }
+    if (registered) {
+        NSLog(@"com.zjx.springboard: zxtouch-runner connected.");
+    }
 }
 
 void zxRunnerHandleEvent(const char *payload, CFWriteStreamRef stream)
@@ -113,8 +151,10 @@ void zxRunnerStreamClosed(CFWriteStreamRef stream)
     zxRunnerInit();
 
     NSArray<ZXRunnerJob *> *orphaned = nil;
+    CFWriteStreamRef closedStream = NULL;
     [gRunnerLock lock];
     if (stream && stream == gRunnerStream) {
+        closedStream = gRunnerStream;
         gRunnerStream = NULL;
         orphaned = gRunnerJobs.allValues;
         for (ZXRunnerJob *job in orphaned) {
@@ -125,6 +165,10 @@ void zxRunnerStreamClosed(CFWriteStreamRef stream)
         }
     }
     [gRunnerLock unlock];
+
+    if (closedStream) {
+        CFRelease(closedStream);
+    }
 
     // The runner kills its children when it loses us. Release anyone waiting
     // rather than leaving a script thread blocked forever.
@@ -156,7 +200,7 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
     job.signal = dispatch_semaphore_create(0);
 
     [gRunnerLock lock];
-    CFWriteStreamRef stream = gRunnerStream;
+    CFWriteStreamRef stream = gRunnerStream ? (CFWriteStreamRef)CFRetain(gRunnerStream) : NULL;
     long long jobId = ++gRunnerNextJob;
     if (stream) gRunnerJobs[@(jobId)] = job;
     [gRunnerLock unlock];
@@ -167,6 +211,7 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
         [gRunnerLock lock];
         [gRunnerJobs removeObjectForKey:@(jobId)];
         [gRunnerLock unlock];
+        CFRelease(stream);
         return -1;
     }
 
@@ -182,7 +227,10 @@ int zxRunnerRunCommand(const char *command, pid_t *processGroup, volatile sig_at
         [gRunnerLock unlock];
 
         if (processGroup) *processGroup = finished ? 0 : pid;
-        if (finished) return status;
+        if (finished) {
+            CFRelease(stream);
+            return status;
+        }
 
         // ScriptPlayer's stop sets cancelRequested and also tries kill() itself,
         // which a sandboxed SpringBoard may not be allowed to do to a process

@@ -6,13 +6,16 @@ from zxtouch import datahandler
 from zxtouch import kbdtasktypes
 from zxtouch import deviceinfotasktypes
 from zxtouch import colorsearchtasktypes
+from zxtouch.video import VideoFrame, VideoProtocolError, VideoStream
 
 
 class zxtouch:
-    def __init__(self, ip):
+    def __init__(self, ip, port=6000):
+        self._host = str(ip)
+        self._port = int(port)
         self.s = socket.socket()
         self._recv_buffer = bytearray()
-        self.s.connect((str(ip), 6000))
+        self.s.connect((self._host, self._port))
         time.sleep(0.1)
 
     def _recv_line(self):
@@ -83,6 +86,35 @@ class zxtouch:
             raise RuntimeError("Invalid ZXTouch screenshot content length: {}".format(content_length))
 
         return self._recv_exact(content_length)
+
+    def open_video_stream(
+        self,
+        *,
+        codec="h264",
+        fps=None,
+        max_dim=None,
+        bitrate=None,
+        quality=None,
+        rotate="auto",
+        timeout=5.0,
+    ) -> VideoStream:
+        """Open a dedicated TCP connection streaming framed H.264 Annex-B or MJPEG video."""
+        host = getattr(self, "_host", None)
+        port = getattr(self, "_port", 6000)
+        if not host:
+            peer = self.s.getpeername()
+            host, port = peer[0], peer[1]
+        return VideoStream.open(
+            host,
+            port,
+            codec=codec,
+            fps=fps,
+            max_dim=max_dim,
+            bitrate=bitrate,
+            quality=quality,
+            rotate=rotate,
+            timeout=timeout,
+        )
 
     def touch(self, type, finger_index, x, y):
         """Send one touch in pixels from the top-left of the current screen image."""

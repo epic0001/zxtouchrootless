@@ -3,6 +3,13 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = pccontrol
 
 pccontrol_FILES = Tweak.xm SocketServer.xm Touch.xm Screen.xm Task.xm Process.xm AlertBox.xm Common.xm Record.xm Play.xm Window.xm Popup.xm Toast.xm UIKeyboard.xm DeviceInfo.xm TouchIndicator/TouchIndicatorWindow.xm TouchIndicator/TouchIndicatorView.xm TouchIndicator/TouchIndicatorCoordinateView.xm TouchIndicator/TouchIndicatorViewList.xm ScriptPlayer.xm Runner.xm TextRecognization/VKOcrManager.xm TextRecognization/TextRecognizer.xm UpdateCache.xm ColorPicker.xm TemplateMatch.xm ScreenMatch.xm \
+	Video/ZXDisplayState.xm \
+	Video/ZXCapturePool.m \
+	Video/ZXCaptureEngine.m \
+	Video/ZXVideoProtocol.m \
+	Video/ZXVideoEncoder.m \
+	Video/ZXVideoTCPSink.m \
+	Video/ZXVideoStreamer.m \
 	../zxtouch/zxtouch/RemoteDashboardServer.m \
 	../zxtouch/zxtouch/GCDWebServer/Core/GCDWebServerResponse.m \
 	../zxtouch/zxtouch/GCDWebServer/Core/GCDWebServerRequest.m \
@@ -26,7 +33,7 @@ pccontrol_CFLAGS = -Wno-error -Wno-module-import-in-extern-c -fobjc-arc \
 	-I../zxtouch/zxtouch/GCDWebServer/Core \
 	-I../zxtouch/zxtouch/GCDWebServer/Responses \
 	-I../zxtouch/zxtouch/GCDWebServer/Requests
-pccontrol_FRAMEWORKS = UIKit AssetsLibrary AVFoundation CoreMedia CoreVideo IOSurface IOMobileFramebuffer Accelerate MobileCoreServices
+pccontrol_FRAMEWORKS = UIKit AssetsLibrary AVFoundation CoreMedia CoreVideo CoreImage IOSurface IOMobileFramebuffer Accelerate MobileCoreServices VideoToolbox Metal ImageIO QuartzCore
 pccontrol_ARCHS = arm64 arm64e
 
 pccontrol_PRIVATE_FRAMEWORKS = IOKit

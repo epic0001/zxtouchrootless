@@ -34,4 +34,33 @@ int main(void)
     expect_point(square, 350, 700, 0.5, 0.25);
     expect_point(ZXScreenFrameForPortrait(1000, 3000, ZXFrameUpright), 100, 2700, 0.1, 0.9);
     expect_point(portrait, -10, 2500, 0.0, 1.0);
+
+    // Raw render surface to public orientation quarter turns (normal vs landscape-render iPad).
+    assert(ZXRenderQuarterTurns(ZXFrameUpright, 0) == 0);
+    assert(ZXRenderQuarterTurns(ZXFrameUpsideDown, 0) == 2);
+    assert(ZXRenderQuarterTurns(ZXFrameRotatedLeft, 0) == 3);
+    assert(ZXRenderQuarterTurns(ZXFrameRotatedRight, 0) == 1);
+
+    assert(ZXRenderQuarterTurns(ZXFrameUpright, 1) == 1);
+    assert(ZXRenderQuarterTurns(ZXFrameUpsideDown, 1) == 3);
+    assert(ZXRenderQuarterTurns(ZXFrameRotatedLeft, 1) == 0);
+    assert(ZXRenderQuarterTurns(ZXFrameRotatedRight, 1) == 2);
+
+    // Raw surface dimensions stay constant across app orientations.
+    int raw_w = 0, raw_h = 0;
+    ZXRawSurfaceSize(1242, 2208, 0, &raw_w, &raw_h);
+    assert(raw_w == 1242 && raw_h == 2208);
+    ZXRawSurfaceSize(2048, 2732, 1, &raw_w, &raw_h);
+    assert(raw_w == 2732 && raw_h == 2048);
+
+    // Downscaling rounds to positive even dimensions and never upscales.
+    int sw = 0, sh = 0;
+    ZXScaledEvenSize(1170, 2532, 1280, &sw, &sh);
+    assert(sw == 590 && sh == 1280);
+    ZXScaledEvenSize(1242, 2208, 720, &sw, &sh);
+    assert(sw == 404 && sh == 720);
+    ZXScaledEvenSize(640, 480, 1280, &sw, &sh);
+    assert(sw == 640 && sh == 480);
+    ZXScaledEvenSize(641, 481, 1280, &sw, &sh);
+    assert(sw == 640 && sh == 480);
 }

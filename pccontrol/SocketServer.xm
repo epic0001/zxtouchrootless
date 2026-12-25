@@ -1,10 +1,17 @@
 #include "SocketServer.h"
 #include "Task.h"
 #include "Runner.h"
+#include "Video/ZXVideoStreamer.h"
 #include <errno.h>
 #include <poll.h>
 #include <time.h>
 #import <os/lock.h>
+
+typedef NS_ENUM(NSUInteger, ZXSocketMode) {
+    ZXSocketModeUndecided = 0,
+    ZXSocketModeControl = 1,
+    ZXSocketModeStreaming = 2,
+};
 
 static const NSUInteger kZXSocketMaxPendingBytes = 1024 * 1024;
 static const double kZXSocketWriteNoProgressTimeoutSeconds = 5.0;
@@ -21,6 +28,8 @@ static double zxMonotonicSeconds(void)
     BOOL _closed;
     BOOL _readClosed;
     BOOL _writeStreamClosed;
+    BOOL _deferWriteStreamClose;
+    dispatch_block_t _onCloseBlock;
 }
 @property (nonatomic, readonly) CFSocketNativeHandle fd;
 @property (nonatomic, readonly) CFReadStreamRef readStream;
@@ -30,6 +39,7 @@ static double zxMonotonicSeconds(void)
 @property (nonatomic, readonly) NSMutableData *inputBuffer;
 @property (nonatomic, readonly) NSLock *writeLock;
 @property (nonatomic, readonly) BOOL loopback;
+@property (nonatomic, assign) ZXSocketMode mode;
 
 - (instancetype)initWithFD:(CFSocketNativeHandle)fd
                 readStream:(CFReadStreamRef)readStream
@@ -38,6 +48,10 @@ static double zxMonotonicSeconds(void)
 - (BOOL)isClosed;
 - (BOOL)markReadClosed;
 - (BOOL)markClosed;
+- (BOOL)setDeferWriteStreamClose:(BOOL)deferClose;
+- (BOOL)shouldDeferWriteStreamClose;
+- (void)attachOnCloseBlock:(dispatch_block_t)onCloseBlock;
+- (dispatch_block_t)takeOnCloseBlock;
 - (void)closeWriteStreamSafely;
 @end
 
@@ -54,10 +68,12 @@ static double zxMonotonicSeconds(void)
         _closed = NO;
         _readClosed = NO;
         _writeStreamClosed = NO;
+        _deferWriteStreamClose = NO;
         _fd = fd;
         _readStream = readStream;
         _writeStream = writeStream;
         _loopback = loopback;
+        _mode = ZXSocketModeUndecided;
         _inputBuffer = [NSMutableData data];
         _writeLock = [[NSLock alloc] init];
         _commandQueue = dispatch_queue_create("com.zjx.springboard.socket-client", DISPATCH_QUEUE_SERIAL);
@@ -90,6 +106,49 @@ static double zxMonotonicSeconds(void)
     _closed = YES;
     os_unfair_lock_unlock(&_stateLock);
     return transitioned;
+}
+
+- (BOOL)setDeferWriteStreamClose:(BOOL)deferClose
+{
+    os_unfair_lock_lock(&_stateLock);
+    BOOL wasClosed = _closed;
+    if (!wasClosed || !deferClose) {
+        _deferWriteStreamClose = deferClose;
+    }
+    os_unfair_lock_unlock(&_stateLock);
+    return !wasClosed;
+}
+
+- (BOOL)shouldDeferWriteStreamClose
+{
+    os_unfair_lock_lock(&_stateLock);
+    BOOL deferClose = _deferWriteStreamClose;
+    os_unfair_lock_unlock(&_stateLock);
+    return deferClose;
+}
+
+- (void)attachOnCloseBlock:(dispatch_block_t)onCloseBlock
+{
+    dispatch_block_t invokeImmediately = nil;
+    os_unfair_lock_lock(&_stateLock);
+    if (_closed) {
+        invokeImmediately = [onCloseBlock copy];
+    } else {
+        _onCloseBlock = [onCloseBlock copy];
+    }
+    os_unfair_lock_unlock(&_stateLock);
+    if (invokeImmediately) {
+        invokeImmediately();
+    }
+}
+
+- (dispatch_block_t)takeOnCloseBlock
+{
+    os_unfair_lock_lock(&_stateLock);
+    dispatch_block_t block = _onCloseBlock;
+    _onCloseBlock = nil;
+    os_unfair_lock_unlock(&_stateLock);
+    return block;
 }
 
 - (void)closeWriteStreamSafely
@@ -182,6 +241,11 @@ static void zxCompleteClosingConnection(ZXSocketConnection *connection)
 
     zxRunnerStreamClosed(connection.writeStream);
 
+    dispatch_block_t onCloseBlock = [connection takeOnCloseBlock];
+    if (onCloseBlock) {
+        onCloseBlock();
+    }
+
     if (runLoop) {
         if (CFRunLoopGetCurrent() == runLoop) {
             zxStopReadingOnRunLoop(connection);
@@ -194,11 +258,14 @@ static void zxCompleteClosingConnection(ZXSocketConnection *connection)
     }
 
     // Reclaim the write stream and underlying socket descriptor promptly once
-    // any active writer exits writeLock, without waiting for long-running tasks
-    // on commandQueue to finish or blocking the socket run loop.
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [connection closeWriteStreamSafely];
-    });
+    // any active writer exits writeLock, unless an upgraded video sink owns a
+    // dispatch write source on fd and will invoke closeWriteStreamSafely from
+    // its cancel handler.
+    if (![connection shouldDeferWriteStreamClose]) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            [connection closeWriteStreamSafely];
+        });
+    }
 }
 
 static void zxBeginClosingConnection(ZXSocketConnection *connection)
@@ -306,17 +373,32 @@ static void readStreamCallback(CFReadStreamRef stream, CFStreamEventType eventyp
     }
 
     if (eventype == kCFStreamEventEndEncountered) {
-        zxFinishReadingAndDrainOnRunLoop(connection);
+        if (connection.mode == ZXSocketModeStreaming) {
+            zxBeginClosingConnection(connection);
+        } else {
+            zxFinishReadingAndDrainOnRunLoop(connection);
+        }
         return;
     }
 
     UInt8 readDataBuff[2048];
     CFIndex hasRead = CFReadStreamRead(stream, readDataBuff, sizeof(readDataBuff));
     if (hasRead == 0) {
-        zxFinishReadingAndDrainOnRunLoop(connection);
+        if (connection.mode == ZXSocketModeStreaming) {
+            zxBeginClosingConnection(connection);
+        } else {
+            zxFinishReadingAndDrainOnRunLoop(connection);
+        }
         return;
     }
     if (hasRead < 0) {
+        zxBeginClosingConnection(connection);
+        return;
+    }
+
+    // Dedicated video streaming connections are strictly server-to-client once
+    // upgraded; any trailing client bytes close the stream immediately.
+    if (connection.mode == ZXSocketModeStreaming) {
         zxBeginClosingConnection(connection);
         return;
     }
@@ -357,6 +439,91 @@ static void readStreamCallback(CFReadStreamRef stream, CFStreamEventType eventyp
 
         if ([commandData length] < 2) {
             continue;
+        }
+
+        const UInt8 *cmdBytes = (const UInt8 *)[commandData bytes];
+        BOOL isVideoStreamRequest = (cmdBytes[0] == '3' && cmdBytes[1] == '1');
+
+        if (isVideoStreamRequest) {
+            if (connection.mode != ZXSocketModeUndecided) {
+                void (^rejectBlock)(void) = ^{
+                    @autoreleasepool {
+                        if (![connection isClosed]) {
+                            notifyClient((UInt8 *)"-1;;Video streaming requires a dedicated connection\r\n",
+                                         connection.writeStream);
+                        }
+                    }
+                };
+                if (clientQueue != nil) {
+                    dispatch_async(clientQueue, rejectBlock);
+                } else {
+                    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), rejectBlock);
+                }
+                continue;
+            }
+
+            if ([pendingData length] > 0) {
+                connection.mode = ZXSocketModeStreaming;
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                    @autoreleasepool {
+                        notifyClient((UInt8 *)"-1;;Unexpected data after video stream request\r\n",
+                                     connection.writeStream);
+                        zxBeginClosingConnection(connection);
+                    }
+                });
+                return;
+            }
+
+            connection.mode = ZXSocketModeStreaming;
+            NSData *rawArgsData = [NSData dataWithBytes:cmdBytes + 2
+                                                 length:[commandData length] - 2];
+
+            if (![connection setDeferWriteStreamClose:YES]) {
+                return;
+            }
+
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                @autoreleasepool {
+                    if ([connection isClosed]) {
+                        [connection setDeferWriteStreamClose:NO];
+                        [connection closeWriteStreamSafely];
+                        return;
+                    }
+
+                    NSString *errorMessage = nil;
+                    dispatch_block_t cancelVideo = zxVideoSubscribeTCPClient(
+                        connection.fd,
+                        (const char *)[rawArgsData bytes],
+                        (size_t)[rawArgsData length],
+                        ^{
+                            zxBeginClosingConnection(connection);
+                        },
+                        ^{
+                            [connection closeWriteStreamSafely];
+                        },
+                        &errorMessage);
+
+                    if (!cancelVideo) {
+                        NSString *reply = [NSString stringWithFormat:@"-1;;%@\r\n",
+                                           errorMessage ?: @"Unable to start video stream"];
+                        notifyClient((UInt8 *)[reply UTF8String], connection.writeStream);
+                        [connection setDeferWriteStreamClose:NO];
+                        if ([connection markClosed]) {
+                            zxCompleteClosingConnection(connection);
+                        } else {
+                            [connection closeWriteStreamSafely];
+                        }
+                        return;
+                    }
+
+                    [connection attachOnCloseBlock:cancelVideo];
+                }
+            });
+            return;
+        }
+
+        if (connection.mode == ZXSocketModeUndecided) {
+            connection.mode = ZXSocketModeControl;
         }
 
         NSMutableData *nullTerminatedCommand = [commandData mutableCopy];

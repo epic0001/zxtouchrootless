@@ -181,6 +181,7 @@ device = zxtouch("127.0.0.1")  # use device IP for remote control
 | `ocr` / `get_supported_ocr_languages` | Working |
 | `image_match` | Working (Accelerate.framework, no OpenCV) |
 | `screenshot` | Working (direct in-memory JPEG over TCP) |
+| `open_video_stream` | Working (hardware H.264 Annex-B / MJPEG over dedicated TCP) |
 | `insert_text` / `show_keyboard` / `hide_keyboard` / `move_cursor` | Working (via appdelegate tweak) |
 
 ---
@@ -557,6 +558,37 @@ device.disconnect()
 The wire response is `0;;image/jpeg;;<CONTENT_LENGTH>\r\n` followed immediately
 by exactly `CONTENT_LENGTH` raw JPEG bytes. Server errors remain text responses
 in the form `-1;;<message>\r\n`.
+
+---
+
+## Live video stream
+
+`open_video_stream()` opens a dedicated TCP connection to the same ZXTouch port (`6000`) and streams framed hardware-encoded H.264 Annex-B (default) or MJPEG directly from SpringBoard's display surface, leaving the control connection free for `touch()`, `ocr()`, and `screenshot()`.
+
+```python
+import sys
+from zxtouch.client import zxtouch
+
+device = zxtouch("127.0.0.1")
+
+with device.open_video_stream(codec="h264", fps=30, max_dim=1280, rotate="auto") as stream:
+    # Pipe straight to: ffplay -fflags nobuffer -flags low_delay -f h264 -i pipe:0
+    stream.write_annexb(sys.stdout.buffer)
+```
+
+Parameters:
+
+- `codec`: `"h264"` (default, VideoToolbox hardware encoder, Annex-B with SPS/PPS on every IDR) or `"mjpeg"`
+- `fps`: `1`–`60` (default `30` for H.264, `15` for MJPEG)
+- `max_dim`: `160`–`4096` max long edge in pixels without upscaling (default `1280` for H.264, `960` for MJPEG)
+- `bitrate`: `100000`–`50000000` bps (`h264` only, default `4000000`)
+- `quality`: `1`–`100` (`mjpeg` only, default `75`)
+- `rotate`: `"auto"` (default — rotates on device into upright display coordinates matching `screenshot()` and `touch()`) or `"raw"` (encodes in raw display-surface orientation without recreating the encoder on rotation and reports `frame.rotation_cw` / `frame.rotation_degrees`)
+
+Wire format (`TASK_VIDEO_STREAM = 31`, must be the first command on a dedicated TCP connection):
+
+- Handshake reply: `0;;video/h264;;1;;32;;<width>;;<height>;;<fps>;;<orientation>;;<rotation_cw>\r\n` (or `-1;;<message>\r\n` on error).
+- Each frame: 32-byte big-endian `ZXVF` header (`!4sBBHHHBBBBQII`: magic, version, flags, header size, width, height, orientation, codec, `rotation_cw`, reserved, `pts_us`, `payload_length`, sequence) followed by `payload_length` bytes. Close the socket to stop streaming.
 
 ---
 
